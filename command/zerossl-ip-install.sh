@@ -180,13 +180,19 @@ CERT_PUB="$(openssl x509 -in "$CERT_DIR/certificate.crt" -pubkey -noout | openss
 KEY_PUB="$(openssl pkey -in "$CERT_DIR/private.key" -pubout -outform DER | openssl dgst -sha256)"
 [[ "$CERT_PUB" == "$KEY_PUB" ]] || die "私钥不匹配"
 
-info "启用 443 HTTPS..."
+# 裸 IP HTTPS 通常不发送域名 SNI；使用 443 默认站点提供 IP 证书。
+# NAT 服务器上公网 IP 不在网卡上，因此不能 listen 公网IP:443。
+# 若其他站点已有默认 HTTPS 监听，停止并由管理员决定是否替换，以免影响其他服务。
+if "$NGINX_BIN" -T 2>&1 | grep -Eq '^[[:space:]]*listen[[:space:]]+[^;]*443[^;]*default_server[^;]*;'; then
+  die "检测到现有 HTTPS default_server。证书已签发并下载，请先检查 443 默认站点，避免修改其他网站"
+fi
+info "启用 443 HTTPS，并将 IP 证书设置为默认 TLS 站点..."
 if [[ -f "$CONF" ]]; then cp -p "$CONF" "$CERT_DIR/http-vhost.conf"; fi
 if [[ "$SITE_MODE" == "existing" ]]; then
 cat > "$CONF" <<EOF
 # Managed by zerossl-ip-install.sh. HTTPS-only; HTTP handled by ssl.com.conf.
 server {
-    listen 443 ssl;
+    listen 443 ssl default_server;
     server_name $IP;
     root $WEBROOT;
     ssl_certificate $CERT_DIR/fullchain.pem;
@@ -208,7 +214,7 @@ server {
     location / { return 404; }
 }
 server {
-    listen 443 ssl;
+    listen 443 ssl default_server;
     server_name $IP;
     root $WEBROOT;
     ssl_certificate $CERT_DIR/fullchain.pem;
