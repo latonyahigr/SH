@@ -38,9 +38,18 @@ for n in "$a" "$b" "$c" "$d"; do ((10#$n <= 255)) || die "IP 格式错误"; done
 
 CERT_DIR="$CERT_BASE/$IP"
 CONF="$VHOST_DIR/zz-zerossl-ip-${IP//./-}.conf"
-[[ ! -e "$CONF" ]] || die "脚本管理的站点配置已存在：$CONF。请勿重复执行覆盖"
+if [[ -e "$CONF" ]]; then
+  if grep -Fq '# Managed by zerossl-ip-install.sh.' "$CONF" && ! grep -Eq '^[[:space:]]*listen[[:space:]]+443' "$CONF"; then
+    info "检测到上次未完成的 HTTP 站点配置，允许安全重试：$CONF"
+    REUSE_CONF=1
+  else
+    die "此 IP 的站点配置已存在且不适合直接重试：$CONF"
+  fi
+else
+  REUSE_CONF=0
+fi
 # 检查其他宝塔网站是否已经绑定该 IP；不修改其他业务。
-if grep -El "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$VHOST_DIR"/*.conf 2>/dev/null | grep -q .; then
+if grep -El "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$VHOST_DIR"/*.conf 2>/dev/null | grep -vFx "$CONF" | grep -q .; then
   die "已有宝塔网站声明此 IP；为防止冲突，请先处理现有虚拟主机后再执行"
 fi
 if [[ -e "$CERT_DIR/private.key" || -e "$CERT_DIR/order.json" ]]; then
@@ -66,6 +75,7 @@ echo
 api_url(){ printf 'url = "https://api.zerossl.com%s?access_key=%s"\n' "$1" "$API_KEY"; }
 
 info "创建仅用于 IP 验证的 HTTP 站点..."
+if [[ "$REUSE_CONF" -eq 0 ]]; then
 cat > "$CONF" <<EOF
 # Managed by zerossl-ip-install.sh. Do not combine with another IP virtual host.
 server {
@@ -79,9 +89,14 @@ server {
     location / { return 404; }
 }
 EOF
-if ! "$NGINX_BIN" -t; then rm -f "$CONF"; die "Nginx 配置检查失败，已撤销新站点"; fi
+fi
+if ! "$NGINX_BIN" -t; then
+  if [[ "$REUSE_CONF" -eq 0 ]]; then rm -f "$CONF"; fi
+  die "Nginx 配置检查失败"
+fi
 "$NGINX_BIN" -s reload
 printf 'READY\n' > "$WEBROOT/.well-known/pki-validation/test.txt"
+chmod 644 "$WEBROOT/.well-known/pki-validation/test.txt"
 HTTP_TEST="$(curl --noproxy '*' -fsS --max-time 15 "http://$IP/.well-known/pki-validation/test.txt" || true)"
 [[ "$HTTP_TEST" == "READY" ]] || die "公网 HTTP 验证失败。请检查安全组 TCP 80、Nginx 虚拟主机和公网 IP"
 rm -f "$WEBROOT/.well-known/pki-validation/test.txt"
