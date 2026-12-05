@@ -51,11 +51,16 @@ REUSE_CONF=0
 if [[ -e "$CONF" ]]; then
   grep -Fq '# Managed by zerossl-ip-install.sh.' "$CONF" || die "配置不属于本脚本：$CONF"
   if grep -Eq '^[[:space:]]*listen[[:space:]]+443' "$CONF"; then
-    die "已存在脚本管理的 HTTPS 站点，拒绝覆盖：$CONF"
+    # 已签发证书，允许重新执行 HTTPS 部署；只允许证书目录匹配本次 IP。
+    grep -Fq "ssl_certificate $CERT_DIR/fullchain.pem;" "$CONF" ||
+      die "现有 HTTPS 站点证书路径不同：$CONF"
+    REUSE_CONF=2
+    info "检测到此前部署过的 HTTPS 配置，将保留订单并重新检查 HTTPS"
+  else
+    [[ "$SITE_MODE" != "existing" ]] ||
+      die "存在旧版重复 80 配置：$CONF；先移走旧文件并重载 nginx"
+    REUSE_CONF=1
   fi
-  [[ "$SITE_MODE" != "existing" ]] ||
-    die "存在旧版重复 80 配置：$CONF；先移走旧文件并重载 nginx"
-  REUSE_CONF=1
 fi
 # 仅允许当前脚本配置和选定的宝塔 ssl.com 配置声明此 IP。
 CONFLICTS="$(grep -El "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$VHOST_DIR"/*.conf 2>/dev/null | grep -vFx "$CONF" || true)"
@@ -183,11 +188,16 @@ KEY_PUB="$(openssl pkey -in "$CERT_DIR/private.key" -pubout -outform DER | opens
 # 裸 IP HTTPS 通常不发送域名 SNI；使用 443 默认站点提供 IP 证书。
 # NAT 服务器上公网 IP 不在网卡上，因此不能 listen 公网IP:443。
 # 若其他站点已有默认 HTTPS 监听，停止并由管理员决定是否替换，以免影响其他服务。
-if "$NGINX_BIN" -T 2>&1 | grep -Eq '^[[:space:]]*listen[[:space:]]+[^;]*443[^;]*default_server[^;]*;'; then
-  die "检测到现有 HTTPS default_server。证书已签发并下载，请先检查 443 默认站点，避免修改其他网站"
-fi
+# 检查默认 HTTPS 站点。允许本脚本自己的 default_server；其他站点不能抢占。
+DEFAULT_CONFLICTS="$(grep -lE '^[[:space:]]*listen[[:space:]]+[^;]*443[^;]*default_server[^;]*;' "$VHOST_DIR"/*.conf 2>/dev/null | grep -vFx "$CONF" || true)"
+[[ -z "$DEFAULT_CONFLICTS" ]] ||
+  die "其他站点已经指定 443 default_server：$DEFAULT_CONFLICTS；停止，避免影响原网站"
+# 若 nginx.conf 或其他 include 目录声明 default_server，nginx -t 仍会拦截重复默认站点。
 info "启用 443 HTTPS，并将 IP 证书设置为默认 TLS 站点..."
-if [[ -f "$CONF" ]]; then cp -p "$CONF" "$CERT_DIR/http-vhost.conf"; fi
+if [[ -f "$CONF" ]]; then
+  cp -p "$CONF" "$CERT_DIR/vhost-before-https-$(date +%Y%m%d%H%M%S).conf.bak"
+  cp -p "$CONF" "$CERT_DIR/http-vhost.conf"
+fi
 if [[ "$SITE_MODE" == "existing" ]]; then
 cat > "$CONF" <<EOF
 # Managed by zerossl-ip-install.sh. HTTPS-only; HTTP handled by ssl.com.conf.
@@ -228,8 +238,14 @@ if ! "$NGINX_BIN" -t; then
   die "HTTPS 配置检查失败，已恢复原配置"
 fi
 "$NGINX_BIN" -s reload
-curl --noproxy '*' -sS -o /dev/null --max-time 15 "https://$IP/" ||
-  die "HTTPS TLS 验证失败，检查公网 TCP 443、证书链和默认站点"
+# curl 默认验证 CA 链和 IP SAN。HTTP 主页即使是 404，也不能判作证书故障。
+if ! curl --noproxy '*' -sS -o /dev/null --max-time 15 "https://$IP/"; then
+  die "HTTPS TLS 验证失败。检查 443 默认虚拟主机，原证书文件仍保留"
+fi
+REMOTE_CERT="$(echo | openssl s_client -connect "$IP:443" 2>/dev/null | openssl x509 -noout -fingerprint -sha256)" ||
+  die "无法获取公网实际证书"
+LOCAL_CERT="$(openssl x509 -in "$CERT_DIR/certificate.crt" -noout -fingerprint -sha256)"
+[[ "$REMOTE_CERT" == "$LOCAL_CERT" ]] || die "公网 443 返回的证书不是刚签发的 IP 证书"
 
 info "成功：https://$IP/"
 openssl x509 -in "$CERT_DIR/certificate.crt" -noout -dates -ext subjectAltName
