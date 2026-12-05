@@ -6,4 +6,7 @@ bash <(wget --no-check-certificate -qO- https://raw.githubusercontent.com/latony
 
 debian12 dd debian12 更改系统限制比如腾讯的debian12自带监控
 
+IP申请证书一键部署
+bash <(curl -fsSL "https://raw.githubusercontent.com/latonyahigr/SH/main/command/zerossl-ip-install.sh?$(date +%s)")
+
 
