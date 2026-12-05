@@ -38,34 +38,45 @@ for n in "$a" "$b" "$c" "$d"; do ((10#$n <= 255)) || die "IP 格式错误"; done
 
 CERT_DIR="$CERT_BASE/$IP"
 CONF="$VHOST_DIR/zz-zerossl-ip-${IP//./-}.conf"
+EXISTING_SITE="$VHOST_DIR/ssl.com.conf"
+SITE_MODE="standalone"
+if [[ -f "$EXISTING_SITE" ]] && grep -Eq "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$EXISTING_SITE"; then
+  [[ "$WEBROOT" == "/www/wwwroot/ssl.com" ]] || die "现有站点必须使用默认 WEBROOT"
+  grep -Eq '^[[:space:]]*root[[:space:]]+/www/wwwroot/ssl[.]com[[:space:]]*;' "$EXISTING_SITE" ||
+    die "宝塔 ssl.com 配置的 root 与预期不一致"
+  SITE_MODE="existing"
+  info "复用已有宝塔站点 $EXISTING_SITE；不创建重复的 80 端口"
+fi
+REUSE_CONF=0
 if [[ -e "$CONF" ]]; then
-  if grep -Fq '# Managed by zerossl-ip-install.sh.' "$CONF" && ! grep -Eq '^[[:space:]]*listen[[:space:]]+443' "$CONF"; then
-    info "检测到上次未完成的 HTTP 站点配置，允许安全重试：$CONF"
-    REUSE_CONF=1
-  else
-    die "此 IP 的站点配置已存在且不适合直接重试：$CONF"
+  grep -Fq '# Managed by zerossl-ip-install.sh.' "$CONF" || die "配置不属于本脚本：$CONF"
+  if grep -Eq '^[[:space:]]*listen[[:space:]]+443' "$CONF"; then
+    die "已存在脚本管理的 HTTPS 站点，拒绝覆盖：$CONF"
   fi
-else
-  REUSE_CONF=0
+  [[ "$SITE_MODE" != "existing" ]] ||
+    die "存在旧版重复 80 配置：$CONF；先移走旧文件并重载 nginx"
+  REUSE_CONF=1
 fi
-# 检查其他宝塔网站是否已经绑定该 IP；不修改其他业务。
-if grep -El "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$VHOST_DIR"/*.conf 2>/dev/null | grep -vFx "$CONF" | grep -q .; then
-  die "已有宝塔网站声明此 IP；为防止冲突，请先处理现有虚拟主机后再执行"
+# 仅允许当前脚本配置和选定的宝塔 ssl.com 配置声明此 IP。
+CONFLICTS="$(grep -El "server_name[[:space:]][^;]*$IP([[:space:];]|$)" "$VHOST_DIR"/*.conf 2>/dev/null | grep -vFx "$CONF" || true)"
+if [[ "$SITE_MODE" == "existing" ]]; then
+  CONFLICTS="$(printf '%s\n' "$CONFLICTS" | grep -vFx "$EXISTING_SITE" || true)"
 fi
-if [[ -e "$CERT_DIR/private.key" || -e "$CERT_DIR/order.json" ]]; then
-  die "发现已有私钥或订单：$CERT_DIR；禁止重复申请或覆盖"
+[[ -z "$CONFLICTS" ]] || die "检测到其他重复绑定 IP 的站点：$CONFLICTS"
+if [[ -f "$CERT_DIR/order.json" ]]; then
+  info "发现已有订单，将继续原订单而不是再次创建"
 fi
 [[ "$WEBROOT" == /* && "$WEBROOT" != "/" && "$WEBROOT" != *$'\n'* ]] || die "WEBROOT 无效"
 [[ "$CERT_BASE" != "$WEBROOT"* ]] || die "证书私钥不得位于网站根目录"
 mkdir -p "$CERT_DIR" "$WEBROOT/.well-known/pki-validation"
 chmod 700 "$CERT_DIR"
-chmod 755 "$WEBROOT" "$WEBROOT/.well-known" "$WEBROOT/.well-known/pki-validation"
+chmod 755 "$WEBROOT/.well-known" "$WEBROOT/.well-known/pki-validation"
 
 echo
 info "目标 IP：$IP"
 info "验证目录：$WEBROOT/.well-known/pki-validation"
 info "证书目录：$CERT_DIR"
-info "将新增独立 IP 站点配置：$CONF"
+info "部署模式：$SITE_MODE；目标 HTTPS 配置：$CONF"
 read -r -p "确认继续？输入 YES: " CONFIRM </dev/tty
 [[ "$CONFIRM" == "YES" ]] || die "用户取消"
 read -r -s -p "输入 ZeroSSL API Key（输入不显示）: " API_KEY </dev/tty
@@ -75,7 +86,7 @@ echo
 api_url(){ printf 'url = "https://api.zerossl.com%s?access_key=%s"\n' "$1" "$API_KEY"; }
 
 info "创建仅用于 IP 验证的 HTTP 站点..."
-if [[ "$REUSE_CONF" -eq 0 ]]; then
+if [[ "$SITE_MODE" == "standalone" && "$REUSE_CONF" -eq 0 ]]; then
 cat > "$CONF" <<EOF
 # Managed by zerossl-ip-install.sh. Do not combine with another IP virtual host.
 server {
@@ -91,7 +102,7 @@ server {
 EOF
 fi
 if ! "$NGINX_BIN" -t; then
-  if [[ "$REUSE_CONF" -eq 0 ]]; then rm -f "$CONF"; fi
+  if [[ "$SITE_MODE" == "standalone" && "$REUSE_CONF" -eq 0 ]]; then rm -f "$CONF"; fi
   die "Nginx 配置检查失败"
 fi
 "$NGINX_BIN" -s reload
@@ -102,15 +113,20 @@ HTTP_TEST="$(curl --noproxy '*' -fsS --max-time 15 "http://$IP/.well-known/pki-v
 rm -f "$WEBROOT/.well-known/pki-validation/test.txt"
 
 info "生成 IP SAN 私钥与 CSR..."
-openssl req -new -newkey rsa:2048 -nodes -keyout "$CERT_DIR/private.key" \
-  -out "$CERT_DIR/request.csr" -subj "/CN=$IP" -addext "subjectAltName=IP:$IP" >/dev/null 2>&1
+if [[ ! -s "$CERT_DIR/private.key" || ! -s "$CERT_DIR/request.csr" ]]; then
+  [[ ! -e "$CERT_DIR/order.json" ]] || die "已有订单但私钥或 CSR 缺失，停止以避免密钥失配"
+  openssl req -new -newkey rsa:2048 -nodes -keyout "$CERT_DIR/private.key" \
+    -out "$CERT_DIR/request.csr" -subj "/CN=$IP" -addext "subjectAltName=IP:$IP" >/dev/null 2>&1
+fi
 chmod 600 "$CERT_DIR/private.key"
 info "向 ZeroSSL 创建 90 天证书订单..."
-curl -fsS --config <(api_url "/certificates") -X POST \
-  --data-urlencode "certificate_domains=$IP" \
-  --data-urlencode "certificate_validity_days=$VALIDITY_DAYS" \
-  --data-urlencode "certificate_csr@$CERT_DIR/request.csr" \
-  --data-urlencode "strict_domains=1" -o "$CERT_DIR/order.json" || die "创建订单 HTTP 请求失败"
+if [[ ! -f "$CERT_DIR/order.json" ]]; then
+  curl -fsS --config <(api_url "/certificates") -X POST \
+    --data-urlencode "certificate_domains=$IP" \
+    --data-urlencode "certificate_validity_days=$VALIDITY_DAYS" \
+    --data-urlencode "certificate_csr@$CERT_DIR/request.csr" \
+    --data-urlencode "strict_domains=1" -o "$CERT_DIR/order.json" || die "创建订单 HTTP 请求失败"
+fi
 CERT_ID="$(jq -r '.id // empty' "$CERT_DIR/order.json")"
 [[ -n "$CERT_ID" ]] || { jq '{success,error}' "$CERT_DIR/order.json"; die "证书订单创建失败"; }
 info "订单 ID：$CERT_ID"
@@ -127,11 +143,15 @@ curl --noproxy '*' -fsS --max-time 15 "$VALIDATION_URL" -o "$CERT_DIR/public-val
 cmp -s "$FILE" "$CERT_DIR/public-validation.txt" || die "公网验证内容与 ZeroSSL 不一致"
 
 info "提交 HTTP 验证..."
-curl -fsS --config <(api_url "/certificates/$CERT_ID/challenges") -X POST \
-  --data-urlencode "validation_method=HTTP_CSR_HASH" \
-  -o "$CERT_DIR/verify.json" || die "提交验证请求失败"
-if [[ "$(jq -r '.success == false' "$CERT_DIR/verify.json")" == "true" ]]; then
-  jq '.error' "$CERT_DIR/verify.json"; die "ZeroSSL 拒绝验证"
+curl -fsS --config <(api_url "/certificates/$CERT_ID") -o "$CERT_DIR/status.json" || die "查询订单状态失败"
+CURRENT_STATUS="$(jq -r '.status // empty' "$CERT_DIR/status.json")"
+if [[ "$CURRENT_STATUS" == "draft" ]]; then
+  curl -fsS --config <(api_url "/certificates/$CERT_ID/challenges") -X POST \
+    --data-urlencode "validation_method=HTTP_CSR_HASH" \
+    -o "$CERT_DIR/verify.json" || die "提交验证请求失败"
+  if [[ "$(jq -r '.success == false' "$CERT_DIR/verify.json")" == "true" ]]; then
+    jq '.error' "$CERT_DIR/verify.json"; die "ZeroSSL 拒绝验证"
+  fi
 fi
 
 STATUS=""
@@ -161,7 +181,20 @@ KEY_PUB="$(openssl pkey -in "$CERT_DIR/private.key" -pubout -outform DER | opens
 [[ "$CERT_PUB" == "$KEY_PUB" ]] || die "私钥不匹配"
 
 info "启用 443 HTTPS..."
-cp -p "$CONF" "$CERT_DIR/http-vhost.conf"
+if [[ -f "$CONF" ]]; then cp -p "$CONF" "$CERT_DIR/http-vhost.conf"; fi
+if [[ "$SITE_MODE" == "existing" ]]; then
+cat > "$CONF" <<EOF
+# Managed by zerossl-ip-install.sh. HTTPS-only; HTTP handled by ssl.com.conf.
+server {
+    listen 443 ssl;
+    server_name $IP;
+    root $WEBROOT;
+    ssl_certificate $CERT_DIR/fullchain.pem;
+    ssl_certificate_key $CERT_DIR/private.key;
+    location / { try_files \$uri \$uri/ =404; }
+}
+EOF
+else
 cat > "$CONF" <<EOF
 # Managed by zerossl-ip-install.sh. HTTP challenge and HTTPS IP site.
 server {
@@ -183,13 +216,14 @@ server {
     location / { try_files \$uri \$uri/ =404; }
 }
 EOF
+fi
 if ! "$NGINX_BIN" -t; then
-  cp -p "$CERT_DIR/http-vhost.conf" "$CONF"
-  die "HTTPS 配置检查失败，已恢复 HTTP 配置"
+  if [[ -f "$CERT_DIR/http-vhost.conf" ]]; then cp -p "$CERT_DIR/http-vhost.conf" "$CONF"; else rm -f "$CONF"; fi
+  die "HTTPS 配置检查失败，已恢复原配置"
 fi
 "$NGINX_BIN" -s reload
-TLS_RESULT="$(curl --noproxy '*' -sS -o /dev/null -w '%{ssl_verify_result}' --max-time 15 "https://$IP/" || true)"
-[[ "$TLS_RESULT" == "0" ]] || die "HTTPS 已配置但证书校验未通过，检查公网 TCP 443、证书链和默认站点"
+curl --noproxy '*' -sS -o /dev/null --max-time 15 "https://$IP/" ||
+  die "HTTPS TLS 验证失败，检查公网 TCP 443、证书链和默认站点"
 
 info "成功：https://$IP/"
 openssl x509 -in "$CERT_DIR/certificate.crt" -noout -dates -ext subjectAltName
