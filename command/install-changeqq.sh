@@ -1,5 +1,10 @@
 (
 set -eu
+if [ "$#" -gt 1 ]; then
+    printf '用法：bash install-changeqq.sh [网站根目录]\n' >&2
+    exit 1
+fi
+site_root=${1:-/www/wwwroot/wpk2.com/b2.com_7DjkG}
 umask 077
 staged=$(mktemp /usr/local/bin/.changeqq.XXXXXX)
 trap 'rm -f -- "$staged"' EXIT
@@ -13,7 +18,7 @@ import re
 import shutil
 import tempfile
 
-ROOT = Path("/www/wwwroot/www/wwwroot/a.com")
+ROOT = Path(__CHANGEQQ_SITE_ROOT__)
 FILES = (ROOT / "static/js/kefu.js", ROOT / "index.html")
 BACKUPS = Path("/root/changeqq-backups")
 NUMBER = re.compile(r"[1-9][0-9]{4,11}")
@@ -171,6 +176,17 @@ def main():
 if __name__ == "__main__":
     main()
 PY
+python3 - "$staged" "$site_root" <<'CONFIG'
+from pathlib import Path
+import sys
+
+script = Path(sys.argv[1])
+root = Path(sys.argv[2])
+if not root.is_absolute():
+    raise SystemExit("错误：请输入网站根目录的绝对路径")
+source = script.read_text(encoding="utf-8")
+script.write_text(source.replace("__CHANGEQQ_SITE_ROOT__", repr(str(root)), 1), encoding="utf-8")
+CONFIG
 chmod 700 "$staged"
 "$staged" --check
 if [ -e /usr/local/bin/changeqq ]; then
@@ -185,9 +201,9 @@ printf '安装完成。运行 changeqq 可修改，运行 changeqq --check 可�
 
 # 部署说明
 # 1. 在新 VPS 的 root 终端确认已安装 Bash 和 Python 3.8 或更高版本。
-# 2. 默认站点目录为 /www/wwwroot/a.com。
-#    如目录不同，下载后将上方 ROOT 改为包含 index.html 和 static/js/kefu.js 的实际目录。
-# 3. 执行 bash install-changeqq.sh。安装前会检查网站文件，安装只写入命令及旧命令备份。
+# 2. 默认站点目录为 /www/wwwroot/wpk2.com/b2.com_7DjkG。
+# 3. 执行 bash install-changeqq.sh "/实际网站根目录"。该目录须包含 index.html 和 static/js/kefu.js。
+#    省略路径时使用默认目录。安装前会检查网站文件，安装只写入命令及旧命令备份。
 # 4. 执行 changeqq --check 查看当前 QQ 和匹配组数。
 # 5. 执行 changeqq，输入新 QQ 并输入 y 确认。修改前的网站文件保存在 /root/changeqq-backups/。
 # 6. 再执行 changeqq --check，然后刷新网站，核对客服窗口显示的号码和复制出来的号码。
