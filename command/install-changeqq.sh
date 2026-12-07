@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 
-ROOT = Path("/www/wwwroot//www/wwwroot/a.com")
+ROOT = Path("/www/wwwroot/www/wwwroot/a.com")
 FILES = (ROOT / "static/js/kefu.js", ROOT / "index.html")
 BACKUPS = Path("/root/changeqq-backups")
 NUMBER = re.compile(r"[1-9][0-9]{4,11}")
@@ -185,7 +185,7 @@ printf '安装完成。运行 changeqq 可修改，运行 changeqq --check 可�
 
 # 部署说明
 # 1. 在新 VPS 的 root 终端确认已安装 Bash 和 Python 3.8 或更高版本。
-# 2. 默认站点目录为 /www/wwwroot/wpk2.com/b2.com_7DjkG。
+# 2. 默认站点目录为 /www/wwwroot/a.com。
 #    如目录不同，下载后将上方 ROOT 改为包含 index.html 和 static/js/kefu.js 的实际目录。
 # 3. 执行 bash install-changeqq.sh。安装前会检查网站文件，安装只写入命令及旧命令备份。
 # 4. 执行 changeqq --check 查看当前 QQ 和匹配组数。
