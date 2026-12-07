@@ -13,7 +13,7 @@ import re
 import shutil
 import tempfile
 
-ROOT = Path("/www/wwwroot/wpk2.com/b2.com_7DjkG")
+ROOT = Path("/www/wwwroot//www/wwwroot/a.com")
 FILES = (ROOT / "static/js/kefu.js", ROOT / "index.html")
 BACKUPS = Path("/root/changeqq-backups")
 NUMBER = re.compile(r"[1-9][0-9]{4,11}")
